@@ -102,15 +102,13 @@ All keys are loaded from a `.env` file in the project root via `python-dotenv`.
 |---|---|---|
 | `OPENAI_API_KEY` | LLM inference (`gpt-5-mini`) and embeddings (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
 | `TAVILY_API_KEY` | Web search for current developments and claim verification | [tavily.com](https://tavily.com) |
-| `QDRANT_URL` | Qdrant Cloud endpoint for the vector store | [cloud.qdrant.io](https://cloud.qdrant.io) |
-| `QDRANT_API_KEY` | Authentication for Qdrant Cloud | [cloud.qdrant.io](https://cloud.qdrant.io) |
+| `PINECONE_API_KEY` | Pinecone vector database authentication | [pinecone.io](https://pinecone.io) |
 
 `.env` file format:
 ```env
 OPENAI_API_KEY=sk-...
 TAVILY_API_KEY=tvly-...
-QDRANT_URL=https://your-cluster.qdrant.io
-QDRANT_API_KEY=your-qdrant-api-key
+PINECONE_API_KEY=your-pinecone-api-key
 ```
 
 ---
@@ -122,7 +120,7 @@ app.py (Streamlit UI)
 │
 ├── backend/rag_graph.py       — LangGraph RAG workflow (router → retrieve/verify/direct → answer)
 ├── backend/btw_handler.py     — Off-topic /btw handler (streaming, not stored in history)
-├── backend/vector_store.py    — Qdrant Cloud vector store with cached embeddings
+├── backend/vector_store.py    — Pinecone vector store with cached embeddings (namespaced by session)
 ├── backend/paper_loader.py    — Multi-source paper loader (PDF, TXT, MD, URL, ArXiv)
 └── backend/models.py          — Pydantic models for routing and structured LLM outputs
 ```
@@ -152,7 +150,7 @@ User Query
 | Optimization | Details |
 |---|---|
 | **Embedding cache** | `CacheBackedEmbeddings` writes to `./embedding_cache/` so identical text is never re-embedded across sessions — reduces OpenAI API calls and latency |
-| **Session isolation** | Each session gets its own Qdrant collection (`papeer_{session_id}`) and a separate LangGraph SQLite checkpointer thread — prevents cross-session data leakage |
+| **Session isolation** | Each session gets its own Pinecone **namespace** (`session_{session_id}`) within a single index — prevents cross-session data leakage |
 | **Graph caching** | The LangGraph graph is built once with `@st.cache_resource` and reused across all Streamlit reruns |
 | **Streaming responses** | `graph.stream()` is used with message mode so responses appear token-by-token rather than waiting for the full generation |
 | **Session persistence** | `sessions.json` persists session metadata; SQLite stores full conversation state — app restarts restore the previous session seamlessly |
@@ -170,7 +168,7 @@ User Query
 | **Chunk size 1000 / overlap 200** | Balances retrieval precision (smaller = more focused) against context preservation across chunk boundaries. The 200-char overlap ensures sentences split across chunks are still retrievable |
 | **Tavily max 3 results for `/btw`** | Keeps the context window manageable for side-channel queries that are intentionally lightweight and unsaved |
 | **`/btw` exchanges not stored** | These are deliberately out-of-context questions. Storing them would pollute session history and confuse the LLM's understanding of the paper-focused conversation |
-| **Session-scoped Qdrant collections** | Prevents papers from one session leaking into another. Each collection is namespaced by session UUID |
+| **Session-scoped Pinecone namespaces** | Prevents papers from one session leaking into another. Each namespace is namespaced by session UUID |
 | **Claim verification uses two searches** | A general web search catches blog posts and news; an `arxiv.org`-targeted search catches academic superseding work. One search alone misses one of these two important source types |
 | **`k=4` default retrieval chunks** | Balances context richness against prompt length. Too few chunks miss relevant content; too many dilute focus and increase cost |
 

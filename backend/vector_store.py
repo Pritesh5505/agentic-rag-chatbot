@@ -5,15 +5,15 @@ from langchain_classic.embeddings import CacheBackedEmbeddings
 from langchain_classic.storage import LocalFileStore
 from langchain_core.documents import Document
 from langchain_openai import OpenAIEmbeddings
-from langchain_qdrant import QdrantVectorStore
-from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, VectorParams
+from langchain_pinecone import PineconeVectorStore
+from pinecone import Pinecone, ServerlessSpec
 
 load_dotenv()
 
 # ── Config ───────────────────────────────────────────────────────────────────
 
 EMBEDDING_DIM = 1536  # text-embedding-3-small
+INDEX_NAME = "papeer"  # Single Pinecone index for all sessions
 
 # ── Singletons ────────────────────────────────────────────────────────────────
 
@@ -27,30 +27,35 @@ embeddings = CacheBackedEmbeddings.from_bytes_store(
     key_encoder="blake2b",
 )
 
-qdrant_client = QdrantClient(
-    url=os.environ["QDRANT_URL"],
-    api_key=os.environ["QDRANT_API_KEY"],
-    timeout=120,
-)
+# Initialize Pinecone client
+pc = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
+
+# Create index if it doesn't exist
+if INDEX_NAME not in pc.list_indexes().names():
+    pc.create_index(
+        name=INDEX_NAME,
+        dimension=EMBEDDING_DIM,
+        metric="cosine",
+        spec=ServerlessSpec(cloud="aws", region="us-east-1"),
+    )
+
+index = pc.Index(INDEX_NAME)
 
 
-# ── Collection ───────────────────────────────────────────────────────────────
+# ── Namespace (Session Isolation) ────────────────────────────────────────────
 
-def get_collection_name(session_id: str) -> str:
-    return f"papeer_{session_id.replace('-', '_')}"
+def get_namespace(session_id: str) -> str:
+    """Convert session_id to valid Pinecone namespace."""
+    return f"session_{session_id.replace('-', '_')}"
 
 
-def get_vectorstore(session_id: str) -> QdrantVectorStore:
-    collection_name = get_collection_name(session_id)
-    if not qdrant_client.collection_exists(collection_name):
-        qdrant_client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE),
-        )
-    return QdrantVectorStore(
-        client=qdrant_client,
-        collection_name=collection_name,
+def get_vectorstore(session_id: str) -> PineconeVectorStore:
+    """Get or create a vector store for the given session (namespace)."""
+    namespace = get_namespace(session_id)
+    return PineconeVectorStore(
+        index=index,
         embedding=embeddings,
+        namespace=namespace,
     )
 
 
@@ -61,26 +66,26 @@ def add_paper(docs: list[Document], session_id: str) -> None:
 
 
 def list_papers(session_id: str) -> list[str]:
-    collection_name = get_collection_name(session_id)
-    if not qdrant_client.collection_exists(collection_name):
-        return []
+    """List unique paper titles in a session's namespace."""
+    namespace = get_namespace(session_id)
+
+    # Query with a dummy vector to fetch all metadata
+    # Pinecone requires a vector for query, so we use a zero vector
+    dummy_vector = [0.0] * EMBEDDING_DIM
+    results = index.query(
+        vector=dummy_vector,
+        top_k=10000,  # Large number to get all
+        namespace=namespace,
+        include_metadata=True,
+    )
+
     seen: set[str] = set()
     titles: list[str] = []
-    offset = None
-    while True:
-        points, offset = qdrant_client.scroll(
-            collection_name=collection_name,
-            with_payload=True,
-            limit=100,
-            offset=offset,
-        )
-        for point in points:
-            title = (point.payload or {}).get("metadata", {}).get("title")
-            if title and title not in seen:
-                seen.add(title)
-                titles.append(title)
-        if offset is None:
-            break
+    for match in results.matches:
+        title = (match.metadata or {}).get("metadata", {}).get("title")
+        if title and title not in seen:
+            seen.add(title)
+            titles.append(title)
     return titles
 
 
