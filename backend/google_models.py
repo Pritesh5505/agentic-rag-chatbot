@@ -1,3 +1,4 @@
+import math
 import os
 import re
 from typing import Any
@@ -85,84 +86,18 @@ def get_google_models(
         return []
 
 
-def _parse_retry_after_seconds(payload: dict[str, Any], text: str) -> int | None:
-    details = payload.get("error", {}).get("details", [])
-    for detail in details:
-        delay = detail.get("retryDelay")
-        if isinstance(delay, str):
-            match = re.search(r"(\d+(?:\.\d+)?)s", delay)
-            if match:
-                return max(1, int(float(match.group(1))))
+def parse_retry_after_seconds(payload: dict[str, Any], text: str, header: str = "") -> int:
+    if header.isdigit():
+        return max(1, int(header))
+
+    error = payload.get("error", payload)
+    if isinstance(error, dict):
+        for detail in error.get("details") or []:
+            delay = detail.get("retryDelay") if isinstance(detail, dict) else None
+            if isinstance(delay, str) and (match := re.fullmatch(r"(\d+(?:\.\d+)?)s", delay)):
+                return max(1, math.ceil(float(match.group(1))))
     match = re.search(r"retry in (\d+(?:\.\d+)?)s", text, re.IGNORECASE)
-    if match:
-        return max(1, int(float(match.group(1))))
-    return None
-
-
-def probe_google_model(
-    model_id: str,
-    api_key: str | None = None,
-    timeout: int = 25,
-) -> dict[str, Any]:
-    """Run a minimal 1-token generateContent check for a Google model on demand."""
-    key = api_key or os.getenv("GOOGLE_API_KEY")
-    if not key:
-        return {
-            "provider": "google",
-            "id": model_id,
-            "ok": False,
-            "status_code": None,
-            "error": "GOOGLE_API_KEY not configured",
-        }
-
-    url = f"{GOOGLE_MODELS_URL}/{model_id}:generateContent"
-    headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
-    body = {
-        "contents": [{"parts": [{"text": "hi"}]}],
-        "generationConfig": {"maxOutputTokens": 1},
-    }
-
-    try:
-        response = requests.post(url, headers=headers, json=body, timeout=timeout)
-        if response.ok:
-            return {
-                "provider": "google",
-                "id": model_id,
-                "ok": True,
-                "status_code": response.status_code,
-                "error": None,
-                "retry_after_seconds": None,
-            }
-
-        try:
-            payload = response.json()
-            err_msg = payload.get("error", {}).get("message", response.text[:300])
-        except ValueError:
-            payload = {}
-            err_msg = response.text[:300]
-
-        retry_after = (
-            _parse_retry_after_seconds(payload, err_msg)
-            if response.status_code == 429
-            else None
-        )
-        return {
-            "provider": "google",
-            "id": model_id,
-            "ok": False,
-            "status_code": response.status_code,
-            "error": err_msg,
-            "retry_after_seconds": retry_after,
-        }
-    except requests.exceptions.RequestException as exc:
-        return {
-            "provider": "google",
-            "id": model_id,
-            "ok": False,
-            "status_code": None,
-            "error": str(exc),
-            "retry_after_seconds": None,
-        }
+    return max(1, math.ceil(float(match.group(1)))) if match else 60
 
 
 if __name__ == "__main__":

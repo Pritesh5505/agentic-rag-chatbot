@@ -1,14 +1,17 @@
 import json
 import tempfile
 import uuid
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
 from langchain_core.messages import HumanMessage
-from langchain_openai import ChatOpenAI
+from openai import APIError
 
 from backend.btw_handler import handle_btw
+from backend.chat_models import ChatTurn, ModelsExhausted, list_chat_models
+from backend.embeddings import EmbeddingError
 from backend.paper_loader import load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
 from backend.vector_store import add_paper, list_papers
@@ -22,7 +25,7 @@ def get_graph():
 
 
 SESSIONS_FILE = Path("sessions.json")
-_rename_llm = ChatOpenAI(model="gpt-5-mini")
+get_chat_models = st.cache_data(ttl=300, show_spinner=False)(list_chat_models)
 
 
 def load_sessions() -> dict:
@@ -61,30 +64,31 @@ def _serialize_state(values: dict) -> dict:
     return out
 
 
-def generate_session_name(first_message: str) -> str:
+def render_reply(turn: ChatTurn, chunks: Iterable[str]):
+    placeholder = st.empty()
+    model = turn.active
+    text = ""
     try:
-        response = _rename_llm.invoke(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "Generate a concise 3-5 word title for a research chat session "
-                        "based on the user's first message. Return only the title, "
-                        "no punctuation at the end, no quotes."
-                    ),
-                },
-                {"role": "user", "content": first_message[:500]},
-            ]
-        )
-        return response.content.strip()
-    except Exception:
-        return "New Session"
+        for chunk in chunks:
+            if turn.active != model:
+                model = turn.active
+                text = ""
+            text += chunk
+            placeholder.markdown(text + "▌")
+        placeholder.markdown(text)
+        return placeholder
+    except (ModelsExhausted, EmbeddingError) as exc:
+        placeholder.warning(str(exc))
+        st.stop()
+    except APIError:
+        placeholder.error("The model request failed. Check your API settings or choose another model.")
+        st.stop()
 
 
 def maybe_rename_session(session_id: str, first_message: str) -> None:
     if st.session_state.sessions_meta.get(session_id, {}).get("is_named"):
         return
-    name = generate_session_name(first_message)
+    name = " ".join(first_message.split()[:6])[:60] or "New Session"
     st.session_state.sessions_meta[session_id]["name"] = name
     st.session_state.sessions_meta[session_id]["is_named"] = True
     save_sessions(st.session_state.sessions_meta)
@@ -119,7 +123,13 @@ def load_session_chats(session_id: str) -> list[dict]:
                 chats.append({"role": "user", "content": content})
             elif type_name in ("AIMessage", "AIMessageChunk"):
                 turn += 1
-                chats.append({"role": "assistant", "content": content, "turn": turn, "graph_state": {}})
+                chats.append({
+                    "role": "assistant",
+                    "content": content,
+                    "turn": turn,
+                    "graph_state": {},
+                    "model": msg.response_metadata.get("model_caption"),
+                })
         return chats
     except Exception:
         return []
@@ -161,7 +171,6 @@ with st.sidebar:
     if st.button("+ New Chat", use_container_width=True):
         new_sid = create_session()
         st.session_state.active_session_id = new_sid
-        active_sid = new_sid
         st.rerun()
     st.divider()
     st.markdown("## 💬 Sessions")
@@ -187,6 +196,8 @@ with st.sidebar:
 
     st.divider()
     st.markdown("## 📄 Documents")
+
+    st.caption("Google Gemini Embedding 2 processes document text and search queries.")
 
     # ── Section 1: File upload ─────────────────────────────────────────────────
     st.markdown("**Upload Files**")
@@ -224,7 +235,6 @@ with st.sidebar:
                     finally:
                         if tmp_path:
                             Path(tmp_path).unlink(missing_ok=True)
-            st.rerun()
         else:
             st.warning("No files selected.")
 
@@ -248,7 +258,6 @@ with st.sidebar:
                         st.success(f"Loaded: {url[:60]}")
                     except Exception as e:
                         st.error(f"Failed: {url[:60]} — {e}")
-            st.rerun()
         else:
             st.warning("Enter at least one URL.")
 
@@ -270,7 +279,6 @@ with st.sidebar:
                     st.success(f"Loaded: {loaded_title}")
                 except Exception as e:
                     st.error(f"Failed: {e}")
-            st.rerun()
         else:
             st.warning("Enter a paper title or ArXiv ID.")
 
@@ -299,16 +307,40 @@ st.markdown(
 )
 st.divider()
 
+models = get_chat_models()
+selected = st.selectbox(
+    "Chat model",
+    models,
+    format_func=lambda model: f"{model.name} ({model.provider})",
+    key="chat_model",
+    help="If a model hits its limit, the request may be sent to another listed provider.",
+)
+if not selected:
+    st.warning("No free chat models found. Check GOOGLE_API_KEY or OPENROUTER_API_KEY.")
+    if st.button("Refresh models"):
+        get_chat_models.clear()
+        st.rerun()
+elif cooldown := selected.cooldown:
+    if any(not model.cooldown for model in models):
+        st.caption(f"Rate limited for {cooldown['remaining_seconds']}s. Another model will be used.")
+    else:
+        st.warning("All models are temporarily rate limited. Please try again later.")
+
 # ── Chat display ───────────────────────────────────────────────────────────────
 for msg in st.session_state.chats.get(active_sid, []):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg["role"] == "assistant":
+            if msg.get("model"):
+                st.caption(msg["model"])
             with st.expander(f"📊 Graph state · turn {msg['turn']}", expanded=False):
                 st.json(msg["graph_state"])
 
 # ── Chat input ─────────────────────────────────────────────────────────────────
-if prompt := st.chat_input("Ask about your papers, verify a claim, or search the web…"):
+if prompt := st.chat_input(
+    "Ask about your papers, verify a claim, or search the web…", disabled=not selected
+):
+    turn = ChatTurn(selected, models)
     is_btw = prompt.strip().lower().startswith("/btw")
 
     if is_btw:
@@ -322,20 +354,11 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
             if not query:
                 st.markdown("Please add a question after `/btw`, e.g. `/btw What is attention?`")
             else:
-                placeholder = st.empty()
-                response_text = ""
-                for chunk in handle_btw(query):
-                    response_text += chunk
-                    placeholder.markdown(response_text + "▌")
-                placeholder.markdown(response_text)
+                render_reply(turn, handle_btw(query, turn))
+                st.caption(turn.caption)
             st.caption("Side channel — not saved to session history.")
 
     else:
-        if active_sid not in st.session_state.chats:
-            st.session_state.chats[active_sid] = []
-        if active_sid not in st.session_state.turns:
-            st.session_state.turns[active_sid] = 0
-
         is_first_message = len(st.session_state.chats[active_sid]) == 0
 
         with st.chat_message("user"):
@@ -364,25 +387,15 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
         config = {"configurable": {"thread_id": active_sid}}
 
         with st.chat_message("assistant"):
-            placeholder = st.empty()
-            response_text = ""
-
-            for chunk, metadata in graph.stream(input_state, config, stream_mode="messages"):
-                if (
-                    metadata.get("langgraph_node") == "generate_answer"
-                    and hasattr(chunk, "content")
-                    and chunk.content
-                ):
-                    response_text += chunk.content
-                    placeholder.markdown(response_text + "▌")
-
-            if not response_text:
-                final_values = graph.get_state(config).values
-                response_text = final_values.get("answer") or "No response generated."
-
-            placeholder.markdown(response_text)
-
+            stream = graph.stream(input_state, config, context=turn, stream_mode="messages")
+            placeholder = render_reply(turn, (
+                chunk.content for chunk, metadata in stream
+                if metadata.get("langgraph_node") == "generate_answer" and chunk.content
+            ))
             final_values = graph.get_state(config).values
+            response_text = final_values.get("answer") or "No response generated."
+            placeholder.markdown(response_text)
+            st.caption(turn.caption)
             state_snapshot = _serialize_state(final_values)
 
             with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
@@ -393,6 +406,7 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                 "role": "assistant",
                 "content": response_text,
                 "graph_state": state_snapshot,
+                "model": turn.caption,
                 "turn": current_turn,
             }
         )

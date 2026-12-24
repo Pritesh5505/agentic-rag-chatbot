@@ -1,13 +1,13 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import requests
 from dotenv import load_dotenv
 
-from backend.google_models import get_google_models, probe_google_model
+from backend.google_models import get_google_models
 
 load_dotenv()
 
@@ -17,21 +17,6 @@ HF_WHOAMI_URL = "https://huggingface.co/api/whoami-v2"
 HF_CREDITS_URL = "https://huggingface.co/api/settings/billing/credits"
 HF_USAGE_URL = "https://huggingface.co/api/settings/billing/usage-v2"
 HF_ROUTER_MODELS_URL = "https://router.huggingface.co/v1/models"
-OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
-
-_OPENAI_NON_CHAT_PATTERNS = (
-    "embedding",
-    "whisper",
-    "tts",
-    "dall-e",
-    "gpt-image",
-    "sora",
-    "moderation",
-    "transcribe",
-    "realtime",
-    "audio",
-    "search-api",
-)
 
 # In-memory cooldown tracker keyed by (provider, model_id) -> {"expires_at": float, "reason": str}
 _MODEL_COOLDOWNS: dict[tuple[str, str], dict[str, Any]] = {}
@@ -66,6 +51,11 @@ def get_model_cooldown(provider: str, model_id: str) -> dict[str, Any] | None:
         "remaining_seconds": int(remaining),
         "reason": entry["reason"],
     }
+
+
+def _excluded_model(model_id: str) -> bool:
+    # Aggregators can expose the same models under multiple aliases.
+    return model_id.lower().lstrip("~").startswith(("openai/", "gpt-", "chatgpt-"))
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
@@ -111,6 +101,7 @@ def _build_model_entry(
     available: bool,
     availability_reason: str | None,
     quota: dict[str, Any],
+    supported_parameters: list[str] | None = None,
 ) -> dict[str, Any]:
     cooldown = get_model_cooldown(provider, model_id)
     if cooldown:
@@ -118,6 +109,7 @@ def _build_model_entry(
         availability_reason = f"{cooldown['reason']} ({cooldown['remaining_seconds']}s left)"
 
     return {
+        "supported_parameters": supported_parameters,
         "provider": provider,
         "id": model_id,
         "name": name,
@@ -228,6 +220,8 @@ def get_openrouter_models(
 
     models: list[dict[str, Any]] = []
     for raw in raw_models:
+        if _excluded_model(raw["id"]):
+            continue
         arch = raw.get("architecture") or {}
         out_mods = arch.get("output_modalities") or []
         if "text" not in out_mods or "audio" in out_mods:
@@ -275,6 +269,7 @@ def get_openrouter_models(
         models.append(
             _build_model_entry(
                 provider="openrouter",
+                supported_parameters=raw.get("supported_parameters"),
                 model_id=raw["id"],
                 name=raw.get("name") or raw["id"],
                 context_length=raw.get("context_length"),
@@ -440,6 +435,8 @@ def get_huggingface_models(
 
     models: list[dict[str, Any]] = []
     for raw in raw_models:
+        if _excluded_model(raw["id"]):
+            continue
         arch = raw.get("architecture") or {}
         if "text" not in (arch.get("output_modalities") or []):
             continue
@@ -503,75 +500,7 @@ def get_huggingface_models(
     return models, provider_status
 
 
-# ── OpenAI ────────────────────────────────────────────────────────────────────
-
-
-def _is_openai_chat_model(model_id: str) -> bool:
-    lowered = model_id.lower()
-    return not any(pattern in lowered for pattern in _OPENAI_NON_CHAT_PATTERNS)
-
-
-def get_openai_models(
-    free_only: bool = True,
-    api_key: str | None = None,
-    timeout: int = 20,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Fetch OpenAI chat models. OpenAI has no free tier and no balance endpoint for standard keys."""
-    key = api_key or os.getenv("OPENAI_API_KEY")
-    if not key:
-        return [], {"configured": False, "error": "OPENAI_API_KEY not set"}
-
-    headers = {"Authorization": f"Bearer {key}"}
-    try:
-        response = requests.get(OPENAI_MODELS_URL, headers=headers, timeout=timeout)
-        response.raise_for_status()
-        raw_models = response.json().get("data", [])
-    except (requests.exceptions.RequestException, ValueError) as exc:
-        return [], {"configured": True, "error": str(exc)}
-
-    quota_template = _build_quota_info(
-        used=None,
-        limit=None,
-        remaining=None,
-        unit="usd",
-        resets=None,
-        label="Paid API (balance requires Admin key)",
-        supported=False,
-    )
-
-    models: list[dict[str, Any]] = []
-    for raw in sorted(raw_models, key=lambda m: m.get("id", "")):
-        model_id = raw.get("id", "")
-        if not model_id or not _is_openai_chat_model(model_id):
-            continue
-
-        available = not free_only
-        reason = "Paid API (no free tier)" if free_only else None
-        models.append(
-            _build_model_entry(
-                provider="openai",
-                model_id=model_id,
-                name=model_id,
-                context_length=None,
-                input_modalities=["text"],
-                is_free_tier=False,
-                available=available,
-                availability_reason=reason,
-                quota=dict(quota_template),
-            )
-        )
-
-    provider_status = {
-        "configured": True,
-        "error": None,
-        "quota_supported": False,
-        "quota_note": "Standard API key cannot query org spend; rate limits appear in chat response headers.",
-        "models_count": len(models),
-    }
-    return models, provider_status
-
-
-# ── Unified Aggregator & On-Demand Probe ──────────────────────────────────────
+# ── Unified Aggregator ──────────────────────────────────────
 
 
 def get_all_models_availability(
@@ -579,14 +508,12 @@ def get_all_models_availability(
     providers: list[str] | None = None,
 ) -> dict[str, Any]:
     """Aggregate available & unavailable models and quota status across configured providers."""
-    selected = set(providers or ["openrouter", "google", "huggingface", "openai"])
-
     tasks = {
         "openrouter": lambda: get_openrouter_models(free_only=free_only),
         "google": lambda: get_google_availability(),
         "huggingface": lambda: get_huggingface_models(free_only=free_only),
-        "openai": lambda: get_openai_models(free_only=free_only),
     }
+    selected = set(providers or tasks)
 
     provider_statuses: dict[str, Any] = {}
     available_models: list[dict[str, Any]] = []
@@ -611,110 +538,8 @@ def get_all_models_availability(
         "available_models": available_models,
         "unavailable_models": unavailable_models,
         "providers": provider_statuses,
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "fetched_at": datetime.now(UTC).isoformat(),
     }
-
-
-def _extract_ratelimit_headers(headers: requests.structures.CaseInsensitiveDict) -> dict[str, str]:
-    return {
-        k.lower(): v
-        for k, v in headers.items()
-        if "ratelimit" in k.lower() or "retry-after" in k.lower()
-    }
-
-
-def probe_model(provider: str, model_id: str, timeout: int = 25) -> dict[str, Any]:
-    """Test a single model with a minimal 1-token request to check live usability and headers.
-
-    Marks the model unavailable in the local cooldown registry on 429, 403, or 404.
-    """
-    if provider == "google":
-        result = probe_google_model(model_id, timeout=timeout)
-        status = result.get("status_code")
-        if result.get("ok"):
-            clear_model_cooldown(provider, model_id)
-        elif status == 429:
-            mark_model_exhausted(
-                provider,
-                model_id,
-                cooldown_seconds=result.get("retry_after_seconds") or 60,
-                reason="Google 429 quota/rate limit",
-            )
-        elif status in (403, 404):
-            mark_model_exhausted(
-                provider,
-                model_id,
-                cooldown_seconds=86400,
-                reason=f"Google HTTP {status}: unavailable for this key",
-            )
-        return result
-
-    endpoints = {
-        "openrouter": (
-            "https://openrouter.ai/api/v1/chat/completions",
-            os.getenv("OPENROUTER_API_KEY"),
-        ),
-        "huggingface": (
-            "https://router.huggingface.co/v1/chat/completions",
-            os.getenv("HUGGINGFACEHUB_API_TOKEN"),
-        ),
-        "openai": (
-            "https://api.openai.com/v1/chat/completions",
-            os.getenv("OPENAI_API_KEY"),
-        ),
-    }
-
-    if provider not in endpoints:
-        return {"provider": provider, "id": model_id, "ok": False, "error": f"Unknown provider: {provider}"}
-
-    url, key = endpoints[provider]
-    if not key:
-        return {"provider": provider, "id": model_id, "ok": False, "error": f"API key not set for {provider}"}
-
-    try:
-        response = requests.post(
-            url,
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={
-                "model": model_id,
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 1,
-            },
-            timeout=timeout,
-        )
-        rl_headers = _extract_ratelimit_headers(response.headers)
-        if response.ok:
-            clear_model_cooldown(provider, model_id)
-            return {
-                "provider": provider,
-                "id": model_id,
-                "ok": True,
-                "status_code": response.status_code,
-                "rate_limit_headers": rl_headers,
-                "error": None,
-            }
-
-        err_text = response.text[:300]
-        if response.status_code == 429:
-            retry_s = int(rl_headers.get("retry-after", 60)) if str(rl_headers.get("retry-after", "")).isdigit() else 60
-            mark_model_exhausted(provider, model_id, cooldown_seconds=retry_s, reason=f"{provider} 429 rate limit")
-        elif response.status_code in (402, 403, 404):
-            mark_model_exhausted(
-                provider,
-                model_id,
-                cooldown_seconds=3600,
-                reason=f"{provider} HTTP {response.status_code}: unavailable",
-            )
-        return {
-            "provider": provider,
-            "id": model_id,
-            "ok": False,
-            "status_code": response.status_code,
-            "rate_limit_headers": rl_headers,
-            "error": err_text,
-        }
-    except requests.exceptions.RequestException as exc:
-        return {"provider": provider, "id": model_id, "ok": False, "status_code": None, "error": str(exc)}
 
 
 if __name__ == "__main__":

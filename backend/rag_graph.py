@@ -10,20 +10,19 @@ from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import InjectedToolCallId, tool
-from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, MessagesState, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode, tools_condition
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
+from backend.chat_models import ChatTurn
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
 from backend.vector_store import search as vs_search
 
 load_dotenv()
-
-llm = ChatOpenAI(model="gpt-5.4-mini")
 
 
 # ── State ─────────────────────────────────────────────────────────────────────
@@ -68,12 +67,12 @@ ROUTER_PROMPT = ChatPromptTemplate.from_messages([
     ("human", "{query}"),
 ])
 
-router_chain = ROUTER_PROMPT | llm.with_structured_output(RouterDecision)
 
-
-def router_node(state: RAGState) -> dict:
+def router_node(state: RAGState, runtime: Runtime[ChatTurn]) -> dict:
     query = state["messages"][-1].content
-    decision: RouterDecision = router_chain.invoke({"query": query})
+    decision: RouterDecision = runtime.context.invoke(
+        ROUTER_PROMPT.format_messages(query=query), schema=RouterDecision
+    )
     return {"route": decision.route}
 
 
@@ -139,7 +138,6 @@ def web_search(
 # ── Retrieval agent singletons ────────────────────────────────────────────────
 
 RETRIEVAL_TOOLS = [retrieve_from_vectorstore, web_search]
-retrieval_llm = llm.bind_tools(RETRIEVAL_TOOLS, parallel_tool_calls=False)
 base_tool_node = ToolNode(RETRIEVAL_TOOLS)
 
 RETRIEVE_SYSTEM = (
@@ -172,7 +170,6 @@ RELEVANCY_CHECK_SYSTEM = (
     "no useful information.\n\nBe lenient: if there is any substantive overlap, return true."
 )
 
-relevancy_llm = llm.with_structured_output(RelevancyDecision)
 
 QUERY_REWRITE_SYSTEM = (
     "You are a query rewriting assistant for a research paper retrieval system. "
@@ -185,22 +182,18 @@ QUERY_REWRITE_SYSTEM = (
 
 # ── Nodes ─────────────────────────────────────────────────────────────────────
 
-def agent_node(state: RAGState) -> dict:
+def agent_node(state: RAGState, runtime: Runtime[ChatTurn]) -> dict:
     current_attempts = state.get("retrieval_attempts", 0)
-    # Once at the cap, use plain LLM so the agent cannot emit more tool calls.
-    # This prevents orphaned tool_call IDs from entering the persisted message history.
-    # retrieval llm --> tool call --> tool result
-    # llm --> no tools are bounded --> tool call
-    lm = llm if current_attempts >= MAX_RETRIEVAL_ATTEMPTS else retrieval_llm
+    tools = RETRIEVAL_TOOLS if current_attempts < MAX_RETRIEVAL_ATTEMPTS else None
     messages = [{"role": "system", "content": RETRIEVE_SYSTEM}] + state["messages"]
-    response = lm.invoke(messages)
+    response = runtime.context.invoke(messages, tools=tools)
     updates: dict = {"messages": [response]}
     if getattr(response, "tool_calls", None):
         updates["retrieval_attempts"] = current_attempts + 1
     return updates
 
 
-def relevancy_check_node(state: RAGState) -> dict:
+def relevancy_check_node(state: RAGState, runtime: Runtime[ChatTurn]) -> dict:
     query = state["query"]
     docs = state.get("retrieved_docs") or []
     doc_snippets = "\n\n---\n\n".join(doc.page_content[:300] for doc in docs[:3])
@@ -210,17 +203,17 @@ def relevancy_check_node(state: RAGState) -> dict:
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"
     )
-    decision: RelevancyDecision = relevancy_llm.invoke([
+    decision: RelevancyDecision = runtime.context.invoke([
         {"role": "system", "content": RELEVANCY_CHECK_SYSTEM},
         {"role": "user", "content": prompt},
-    ])
+    ], schema=RelevancyDecision)
     return {"is_relevant": decision.is_relevant}
 
 
-def query_rewrite_node(state: RAGState) -> dict:
+def query_rewrite_node(state: RAGState, runtime: Runtime[ChatTurn]) -> dict:
     original_query = state["query"]
     rewrite_count = state.get("rewrite_count", 0)
-    response = llm.invoke([
+    response = runtime.context.invoke([
         {"role": "system", "content": QUERY_REWRITE_SYSTEM},
         {"role": "user", "content": f"Original query: {original_query}\n\nWrite an improved search query."},
     ])
@@ -248,10 +241,8 @@ CLAIM_ANALYSIS_PROMPT = (
     "- verdict_summary should be 1-2 sentences suitable for display to the user."
 )
 
-verification_llm = llm.with_structured_output(ClaimVerificationResult)
 
-
-def verify_claim_node(state: RAGState) -> dict:
+def verify_claim_node(state: RAGState, runtime: Runtime[ChatTurn]) -> dict:
     claim = state["messages"][-1].content
     tavily_client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
 
@@ -291,9 +282,9 @@ def verify_claim_node(state: RAGState) -> dict:
         f"Claim to verify:\n{claim}\n\n"
         f"Search Results:\n{context}"
     )
-    result: ClaimVerificationResult = verification_llm.invoke([
+    result: ClaimVerificationResult = runtime.context.invoke([
         {"role": "user", "content": prompt}
-    ])
+    ], schema=ClaimVerificationResult)
 
     papers_dicts = [p.model_dump() for p in result.superseding_papers[:3]]
     return {
@@ -303,7 +294,7 @@ def verify_claim_node(state: RAGState) -> dict:
     }
 
 
-def generate_answer_node(state: RAGState) -> dict:
+def generate_answer_node(state: RAGState, runtime: Runtime[ChatTurn]) -> dict:
     route = state.get("route")
     query = state["query"]
 
@@ -321,7 +312,7 @@ def generate_answer_node(state: RAGState) -> dict:
             else:
                 context = "\n\n---\n\n".join(doc.page_content for doc in docs)
                 prompt = f"Answer the question using this context:\n\n{context}\n\nQuestion: {query}"
-                answer = llm.invoke([{"role": "user", "content": prompt}]).content
+                answer = runtime.context.invoke([{"role": "user", "content": prompt}]).content
 
     elif route == "verify_claim":
         verdict = state.get("claim_verdict", "")
@@ -351,9 +342,10 @@ def generate_answer_node(state: RAGState) -> dict:
 
     else:  # direct_answer
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
-        answer = llm.invoke([{"role": "user", "content": prompt}]).content
+        answer = runtime.context.invoke([{"role": "user", "content": prompt}]).content
 
-    return {"answer": answer, "messages": [AIMessage(content=answer)]}
+    message = AIMessage(content=answer, response_metadata={"model_caption": runtime.context.caption})
+    return {"answer": answer, "messages": [message]}
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
@@ -389,7 +381,7 @@ def build_graph(db_path: str = "checkpoints.db"):
     conn = sqlite3.connect(db_path, check_same_thread=False)
     checkpointer = SqliteSaver(conn)
 
-    graph = StateGraph(RAGState)
+    graph = StateGraph(RAGState, context_schema=ChatTurn)
     graph.add_node("router", router_node)
     graph.add_node("agent_node", agent_node)
     graph.add_node("retrieval", base_tool_node)

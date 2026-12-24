@@ -29,7 +29,7 @@ Papeer is a Retrieval-Augmented Generation (RAG) application built with LangGrap
 | **Direct Answers** | General knowledge questions are answered without retrieval or web calls |
 | **`/btw` Command** | A side-channel for off-topic questions outside the session context. The LLM decides to answer directly or search the web. These exchanges are **not stored in session history** |
 | **Multi-session UI** | Open multiple independent sessions simultaneously, each with its own paper collection and conversation history |
-| **Auto Session Naming** | Session titles are automatically generated (3–5 words) from the first message using the LLM |
+| **Auto Session Naming** | Session titles use the first six words of the opening message without an extra API call |
 | **Multiple Paper Sources** | Load papers via file upload (PDF, TXT, MD), web URL, or ArXiv ID/title search |
 | **Graph State Inspector** | Each assistant turn exposes an expandable JSON view of the LangGraph state for debugging |
 | **Streaming Responses** | Assistant responses stream token-by-token with a cursor animation |
@@ -94,19 +94,33 @@ uv run python -m backend.<module_name>
 
 ---
 
+## Document embeddings
+
+Indexing, search and evaluation use [Gemini Embedding 2](https://ai.google.dev/gemini-api/docs/embeddings) at 1,536 dimensions. Google receives uncached document chunks and search queries. Pinecone stores the document text and vectors in `papeer-gemini-embedding-2-1536`. Re-add documents once if they were indexed with another model. Existing indexes remain untouched.
+
+The app caches document and query vectors separately. It saves completed batches of up to 32 chunks. If you hit a limit, retry after the cooldown. Embedding calls never switch models.
+
+For a free-tier setup, use a Google AI Studio key from a project without billing and check [active limits](https://aistudio.google.com/rate-limit). Keep that project separate from any billed hosting project. Review [free-tier data use](https://ai.google.dev/gemini-api/docs/pricing#gemini-embedding-2) before uploading private documents.
+
+Cloud Run charges for active [WebSocket connections](https://cloud.google.com/run/docs/triggering/websockets) and its [local files](https://cloud.google.com/run/docs/container-contract#file_system) disappear when an instance stops. The app currently stores sessions, SQLite checkpoints and the embedding cache locally. Use persistent storage for these files before relying on cloud chat history.
+
 ## Required API Keys
 
 All keys are loaded from a `.env` file in the project root via `python-dotenv`.
 
 | Variable | Purpose | Where to Get It |
 |---|---|---|
-| `OPENAI_API_KEY` | LLM inference (`gpt-5-mini`) and embeddings (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
+| `GOOGLE_API_KEY` | Document embeddings and Gemini Flash chat | Google AI Studio |
+| `OPENROUTER_API_KEY` | Free chat models with tool support | OpenRouter |
 | `TAVILY_API_KEY` | Web search for current developments and claim verification | [tavily.com](https://tavily.com) |
 | `PINECONE_API_KEY` | Pinecone vector database authentication | [pinecone.io](https://pinecone.io) |
 
+Google is required for document features. OpenRouter is optional. The chat picker uses model and quota metadata cached for five minutes. Google does not report remaining quota here. On a quota error, Papeer retries the failed step with another listed model, preferring a different provider (up to four attempts). This may send your prompt and retrieved passages to either configured provider. The selected model stays preferred for later turns after its cooldown.
+
 `.env` file format:
 ```env
-OPENAI_API_KEY=sk-...
+GOOGLE_API_KEY=
+OPENROUTER_API_KEY=
 TAVILY_API_KEY=tvly-...
 PINECONE_API_KEY=your-pinecone-api-key
 ```
@@ -149,7 +163,7 @@ User Query
 
 | Optimization | Details |
 |---|---|
-| **Embedding cache** | `CacheBackedEmbeddings` writes to `./embedding_cache/` so identical text is never re-embedded across sessions — reduces OpenAI API calls and latency |
+| **Embedding cache** | `CacheBackedEmbeddings` writes to `./embedding_cache/` with separate caches for documents and queries |
 | **Session isolation** | Each session gets its own Pinecone **namespace** (`session_{session_id}`) within a single index — prevents cross-session data leakage |
 | **Graph caching** | The LangGraph graph is built once with `@st.cache_resource` and reused across all Streamlit reruns |
 | **Streaming responses** | `graph.stream()` is used with message mode so responses appear token-by-token rather than waiting for the full generation |

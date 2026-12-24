@@ -1,45 +1,27 @@
 import os
+from functools import cache
 
 from dotenv import load_dotenv
-from langchain_classic.embeddings import CacheBackedEmbeddings
-from langchain_classic.storage import LocalFileStore
 from langchain_core.documents import Document
-from langchain_openai import OpenAIEmbeddings
 from langchain_pinecone import PineconeVectorStore
 from pinecone import Pinecone, ServerlessSpec
 
+from backend.embeddings import EMBEDDING_DIM, INDEX_NAME, get_embeddings
+
 load_dotenv()
 
-# ── Config ───────────────────────────────────────────────────────────────────
 
-EMBEDDING_DIM = 1536  # text-embedding-3-small
-INDEX_NAME = "papeer"  # Single Pinecone index for all sessions
-
-# ── Singletons ────────────────────────────────────────────────────────────────
-
-base_embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-embedding_file_store = LocalFileStore("./embedding_cache/")
-embeddings = CacheBackedEmbeddings.from_bytes_store(
-    base_embeddings,
-    embedding_file_store,
-    namespace=base_embeddings.model,
-    query_embedding_cache=True,
-    key_encoder="blake2b",
-)
-
-# Initialize Pinecone client
-pc = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
-
-# Create index if it doesn't exist
-if INDEX_NAME not in pc.list_indexes().names():
-    pc.create_index(
-        name=INDEX_NAME,
-        dimension=EMBEDDING_DIM,
-        metric="cosine",
-        spec=ServerlessSpec(cloud="aws", region="us-east-1"),
-    )
-
-index = pc.Index(INDEX_NAME)
+@cache
+def get_index():
+    pc = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
+    if INDEX_NAME not in pc.list_indexes().names():
+        pc.create_index(
+            name=INDEX_NAME,
+            dimension=EMBEDDING_DIM,
+            metric="cosine",
+            spec=ServerlessSpec(cloud="aws", region="us-east-1"),
+        )
+    return pc.Index(INDEX_NAME)
 
 
 # ── Namespace (Session Isolation) ────────────────────────────────────────────
@@ -53,8 +35,8 @@ def get_vectorstore(session_id: str) -> PineconeVectorStore:
     """Get or create a vector store for the given session (namespace)."""
     namespace = get_namespace(session_id)
     return PineconeVectorStore(
-        index=index,
-        embedding=embeddings,
+        index=get_index(),
+        embedding=get_embeddings(),
         namespace=namespace,
     )
 
@@ -72,7 +54,7 @@ def list_papers(session_id: str) -> list[str]:
     # Query with a dummy vector to fetch all metadata
     # Pinecone requires a vector for query, so we use a zero vector
     dummy_vector = [0.0] * EMBEDDING_DIM
-    results = index.query(
+    results = get_index().query(
         vector=dummy_vector,
         top_k=10000,  # Large number to get all
         namespace=namespace,
@@ -82,7 +64,8 @@ def list_papers(session_id: str) -> list[str]:
     seen: set[str] = set()
     titles: list[str] = []
     for match in results.matches:
-        title = (match.metadata or {}).get("metadata", {}).get("title")
+        metadata = match.metadata or {}
+        title = metadata.get("title") or (metadata.get("metadata") or {}).get("title")
         if title and title not in seen:
             seen.add(title)
             titles.append(title)

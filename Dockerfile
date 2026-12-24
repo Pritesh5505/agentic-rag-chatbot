@@ -15,7 +15,6 @@ COPY documents/ documents/
 # ── Layer 4: application files (change most often — last for cache efficiency) ─
 COPY app.py .
 COPY evaluate.py .
-COPY main.py .
 COPY goldens.json .
 COPY sessions.json .
 

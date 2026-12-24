@@ -225,7 +225,8 @@ CLAUDE.md
 report.md
 
 # tests
-tests/
+tests/*
+!tests/test_*.py
 graph_diag.ipynb
 
 

@@ -64,10 +64,10 @@ docker pull <your-dockerhub-username>/<your-image-name>:<tag>
 # Run the container
 docker run -d \
   -p 8501:8501 \
-  -e OPENAI_API_KEY=<your-openai-api-key> \
+  -e GOOGLE_API_KEY=<your-google-api-key> \
+  -e OPENROUTER_API_KEY=<your-openrouter-api-key> \
   -e TAVILY_API_KEY=<your-tavily-api-key> \
-  -e QDRANT_URL=<your-qdrant-url> \
-  -e QDRANT_API_KEY=<your-qdrant-api-key> \
+  -e PINECONE_API_KEY=<your-pinecone-api-key> \
   --name rag-paper-app \
   <your-dockerhub-username>/<your-image-name>:<tag>
 ```
