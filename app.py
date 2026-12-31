@@ -3,6 +3,7 @@ import tempfile
 import uuid
 from collections.abc import Iterable
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 
 import streamlit as st
@@ -13,7 +14,7 @@ from backend.btw_handler import handle_btw
 from backend.chat_models import ChatTurn, ModelsExhausted, list_chat_models
 from backend.embeddings import EmbeddingError
 from backend.paper_loader import load_arxiv, load_document, load_webpage
-from backend.rag_graph import build_graph
+from backend.rag_graph import build_graph, chat_history
 from backend.vector_store import add_paper, list_papers
 
 st.set_page_config(page_title="Papeer", page_icon="📚", layout="centered")
@@ -69,7 +70,10 @@ def render_reply(turn: ChatTurn, chunks: Iterable[str]):
     model = turn.active
     text = ""
     try:
-        for chunk in chunks:
+        stream = iter(chunks)
+        with st.spinner("Working on your question…", show_time=True):
+            first = next(stream, "")
+        for chunk in chain([first], stream):
             if turn.active != model:
                 model = turn.active
                 text = ""
@@ -116,12 +120,11 @@ def load_session_chats(session_id: str) -> list[dict]:
             return []
         chats = []
         turn = 0
-        for msg in state.values.get("messages", []):
-            type_name = type(msg).__name__
+        for msg in chat_history(state.values.get("messages", [])):
             content = msg.content if isinstance(msg.content, str) else str(msg.content)
-            if type_name == "HumanMessage":
+            if isinstance(msg, HumanMessage):
                 chats.append({"role": "user", "content": content})
-            elif type_name in ("AIMessage", "AIMessageChunk"):
+            else:
                 turn += 1
                 chats.append({
                     "role": "assistant",
@@ -307,25 +310,6 @@ st.markdown(
 )
 st.divider()
 
-models = get_chat_models()
-selected = st.selectbox(
-    "Chat model",
-    models,
-    format_func=lambda model: f"{model.name} ({model.provider})",
-    key="chat_model",
-    help="If a model hits its limit, the request may be sent to another listed provider.",
-)
-if not selected:
-    st.warning("No free chat models found. Check GOOGLE_API_KEY or OPENROUTER_API_KEY.")
-    if st.button("Refresh models"):
-        get_chat_models.clear()
-        st.rerun()
-elif cooldown := selected.cooldown:
-    if any(not model.cooldown for model in models):
-        st.caption(f"Rate limited for {cooldown['remaining_seconds']}s. Another model will be used.")
-    else:
-        st.warning("All models are temporarily rate limited. Please try again later.")
-
 # ── Chat display ───────────────────────────────────────────────────────────────
 for msg in st.session_state.chats.get(active_sid, []):
     with st.chat_message(msg["role"]):
@@ -337,9 +321,73 @@ for msg in st.session_state.chats.get(active_sid, []):
                 st.json(msg["graph_state"])
 
 # ── Chat input ─────────────────────────────────────────────────────────────────
-if prompt := st.chat_input(
-    "Ask about your papers, verify a claim, or search the web…", disabled=not selected
-):
+models = get_chat_models()
+st.html("""
+<style>
+.st-key-composer {
+    position: relative;
+}
+.st-key-composer [data-testid="stChatInput"] > div {
+    padding: 0.9rem 0.75rem 3.25rem;
+    border-radius: 1.25rem;
+}
+.st-key-composer [data-testid="stChatInputSubmitButton"] {
+    position: absolute;
+    bottom: 0.65rem;
+    right: 0.85rem;
+    border-radius: 50%;
+}
+.st-key-composer .st-key-chat_model {
+    position: absolute;
+    bottom: 0.45rem;
+    right: 3.4rem;
+    width: min(14rem, calc(100% - 4rem));
+}
+.st-key-chat_model [data-baseweb="select"] > div {
+    background: transparent;
+    border-color: transparent;
+    border-radius: 1.25rem;
+    font-size: 0.9rem;
+}
+.st-key-chat_model [data-baseweb="select"]:hover > div {
+    background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.st-key-chat_model [data-baseweb="select"],
+.st-key-chat_model [data-baseweb="select"] *,
+[data-testid="stSelectboxVirtualDropdown"] [role="option"] * {
+    cursor: pointer !important;
+}
+</style>
+""")
+with st.bottom:
+    notice = st.container()
+    with st.container(key="composer", gap=None):
+        prompt = st.chat_input(
+            "Ask about your papers, verify a claim, or search the web…", disabled=not models
+        )
+        selected = st.selectbox(
+            "Chat model",
+            models,
+            format_func=lambda model: model.name,
+            key="chat_model",
+            label_visibility="collapsed",
+            filter_mode=None,
+            help="If a model hits its limit, the request may be sent to another listed provider.",
+        )
+
+with notice:
+    if not selected:
+        st.warning("No free chat models found. Check GOOGLE_API_KEY or OPENROUTER_API_KEY.")
+        if st.button("Refresh models"):
+            get_chat_models.clear()
+            st.rerun()
+    elif cooldown := selected.cooldown:
+        if any(not model.cooldown for model in models):
+            st.caption(f"Rate limited for {cooldown['remaining_seconds']}s. Another model will be used.")
+        else:
+            st.warning("All models are temporarily rate limited. Please try again later.")
+
+if prompt:
     turn = ChatTurn(selected, models)
     is_btw = prompt.strip().lower().startswith("/btw")
 

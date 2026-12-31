@@ -1,9 +1,9 @@
 import re
 import tempfile
-import urllib.parse
-import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import requests
 from langchain_community.document_loaders import PyMuPDFLoader, TextLoader, WebBaseLoader
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -56,51 +56,49 @@ def _extract_arxiv_id(query: str) -> str | None:
     return None
 
 
-def _arxiv_api_lookup(arxiv_id: str) -> str:
-    """Fetch paper title by ID from the ArXiv Atom API."""
-    url = f"https://export.arxiv.org/api/query?id_list={arxiv_id}"
-    with urllib.request.urlopen(url, timeout=10) as resp:
-        xml = resp.read().decode()
-    titles = re.findall(r"<title>(.*?)</title>", xml, re.DOTALL)
-    return titles[1].strip() if len(titles) > 1 else arxiv_id
+def _arxiv_entry(**params: str) -> tuple[str, str]:
+    """Resolve the first Atom entry with the same verified HTTPS client as the PDF."""
+    response = requests.get(
+        "https://export.arxiv.org/api/query",
+        params={**params, "max_results": 1},
+        timeout=15,
+    )
+    response.raise_for_status()
+    entry = ET.fromstring(response.content).find("{*}entry")
+    if entry is None:
+        raise ValueError("No arXiv paper found. Check the title or enter its arXiv ID.")
+    paper_id = _extract_arxiv_id(entry.findtext("{*}id") or "")
+    if not paper_id:
+        raise ValueError("Invalid paper ID returned by arXiv.")
+    title = " ".join((entry.findtext("{*}title") or "").split())
+    return paper_id, title or paper_id
 
 
-def _arxiv_search(query: str) -> str:
-    """Search ArXiv Atom API by title phrase and return the top result's bare paper ID."""
-    phrase = query.strip('"')
-    search_query = urllib.parse.quote(f'ti:"{phrase}"')
-    url = f"https://export.arxiv.org/api/query?search_query={search_query}&max_results=1&sortBy=relevance"
-    with urllib.request.urlopen(url, timeout=15) as resp:
-        xml = resp.read().decode()
-    m = re.search(r"<id>https?://arxiv\.org/abs/(\d{4}\.\d{4,5}(?:v\d+)?)</id>", xml)
-    if not m:
-        raise ValueError(f"No ArXiv paper found for: {query}")
-    return re.sub(r"v\d+$", "", m.group(1))
+def load_arxiv(query: str) -> list[Document]:
+    """Download and chunk a paper by arXiv ID, URL or title."""
+    arxiv_id = _extract_arxiv_id(query)
+    title = ""
+    if not arxiv_id:
+        phrase = query.strip().strip('"')
+        arxiv_id, title = _arxiv_entry(search_query=f'ti:"{phrase}"', sortBy="relevance")
 
-
-def _load_arxiv_by_id(arxiv_id: str) -> list[Document]:
-    """Download and chunk an ArXiv paper PDF by its bare ID."""
-    pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
-    with urllib.request.urlopen(pdf_url, timeout=60) as resp:
-        pdf_bytes = resp.read()
+    response = requests.get(f"https://arxiv.org/pdf/{arxiv_id}", timeout=60)
+    response.raise_for_status()
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(pdf_bytes)
+            tmp.write(response.content)
             tmp_path = tmp.name
         docs = PyMuPDFLoader(tmp_path).load()
         if not docs:
             raise ValueError(f"Could not load PDF for ArXiv ID: {arxiv_id}")
-        title = (docs[0].metadata.get("title") or "").strip() or _arxiv_api_lookup(arxiv_id)
+        title = title or (docs[0].metadata.get("title") or "").strip()
+        if not title:
+            _, title = _arxiv_entry(id_list=arxiv_id)
         return _stamp_title(_splitter.split_documents(docs), title)
     finally:
         if tmp_path:
             Path(tmp_path).unlink(missing_ok=True)
-
-
-def load_arxiv(query: str) -> list[Document]:
-    arxiv_id = _extract_arxiv_id(query) or _arxiv_search(query)
-    return _load_arxiv_by_id(arxiv_id)
 
 
 def load_document(source: str) -> list[Document]:

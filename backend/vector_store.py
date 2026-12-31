@@ -47,29 +47,47 @@ def add_paper(docs: list[Document], session_id: str) -> None:
     get_vectorstore(session_id).add_documents(docs)
 
 
-def list_papers(session_id: str) -> list[str]:
-    """List unique paper titles in a session's namespace."""
-    namespace = get_namespace(session_id)
-
-    # Query with a dummy vector to fetch all metadata
-    # Pinecone requires a vector for query, so we use a zero vector
-    dummy_vector = [0.0] * EMBEDDING_DIM
+def _session_metadata(session_id: str):
+    """Read stored text and page offsets without embedding a search query."""
     results = get_index().query(
-        vector=dummy_vector,
-        top_k=10000,  # Large number to get all
-        namespace=namespace,
+        vector=[0.0] * EMBEDDING_DIM,
+        top_k=10000,
+        namespace=get_namespace(session_id),
         include_metadata=True,
     )
-
-    seen: set[str] = set()
-    titles: list[str] = []
     for match in results.matches:
         metadata = match.metadata or {}
         title = metadata.get("title") or (metadata.get("metadata") or {}).get("title")
-        if title and title not in seen:
-            seen.add(title)
-            titles.append(title)
-    return titles
+        if title:
+            yield title, metadata
+
+
+def list_papers(session_id: str) -> list[str]:
+    return sorted({title for title, _ in _session_metadata(session_id)})
+
+
+def paper_chunks(session_id: str, query: str) -> list[Document]:
+    """Return a single paper in reading order, or ask for clarification."""
+    papers: dict[str, list[Document]] = {}
+    for title, metadata in _session_metadata(session_id):
+        if text := metadata.get("text"):
+            papers.setdefault(title, []).append(
+                Document(page_content=text, metadata={
+                    "title": title,
+                    "page": metadata.get("page", 0),
+                    "start_index": metadata.get("start_index", 0),
+                })
+            )
+    if not papers:
+        return []
+    if len(papers) == 1:
+        title = next(iter(papers))
+    else:
+        matches = [name for name in papers if name.casefold() in query.casefold()]
+        if len(matches) != 1:
+            raise ValueError("Which paper should I summarize? Include its title from Loaded Documents.")
+        title = matches[0]
+    return sorted(papers[title], key=lambda d: (d.metadata["page"], d.metadata["start_index"]))
 
 
 def search(query: str, session_id: str, k: int = 4) -> list[Document]:

@@ -8,7 +8,7 @@ class BtwRouteDecision(BaseModel):
 
 
 class RouterDecision(BaseModel):
-    route: Literal["retrieve", "verify_claim", "direct_answer"]
+    route: Literal["summarize", "retrieve", "verify_claim", "direct_answer"]
 
 
 class RelevancyDecision(BaseModel):

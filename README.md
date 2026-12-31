@@ -147,11 +147,13 @@ User Query
     ▼
  Router (LLM)
     │
+    ├── summarize ──► Read paper in page order ──► Generate Answer
+    │
     ├── direct_answer ──────────────────────────► Generate Answer
     │
     ├── retrieve ──► Agent (retriever + web tools) ──► Relevancy Check
     │                        │                              │
-    │                        │◄── Query Rewrite (max 3) ────┘
+    │                        │◄── Query Rewrite (max 1) ────┘
     │                        └──────────────────────────────► Generate Answer
     │
     └── verify_claim ──► Web Search + ArXiv Search ──► Verdict + Paper Links
@@ -178,7 +180,8 @@ User Query
 
 | Constraint | Why |
 |---|---|
-| **Max 3 query rewrites** | The RAG graph caps query rewrites at 3 retries before falling back to a plain LLM answer. Without this cap, ambiguous or unanswerable queries would loop indefinitely, burning API tokens and blocking the user |
+| **One search rewrite** | If retrieval misses, the agent retries once with a revised search while preserving the original question. |
+| **Paper summaries** | Summaries read up to 60 chunks in document order. For longer papers the app samples across the full document and labels the result. |
 | **Chunk size 1000 / overlap 200** | Balances retrieval precision (smaller = more focused) against context preservation across chunk boundaries. The 200-char overlap ensures sentences split across chunks are still retrievable |
 | **Tavily max 3 results for `/btw`** | Keeps the context window manageable for side-channel queries that are intentionally lightweight and unsaved |
 | **`/btw` exchanges not stored** | These are deliberately out-of-context questions. Storing them would pollute session history and confuse the LLM's understanding of the paper-focused conversation |
